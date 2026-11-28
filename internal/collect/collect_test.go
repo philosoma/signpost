@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -318,6 +319,9 @@ func TestFederation(t *testing.T) {
 	if !f.OK() || f.Live != 1 || f.Setting != 1 || f.Total() != 2 || len(f.Links) != 2 || f.Links[1].Name != "Bulgaria" || f.Links[1].State != "setup" {
 		t.Fatalf("stats = %+v", f)
 	}
+	if want := time.Date(2026, 11, 12, 20, 0, 0, 0, time.UTC); !f.Checked.Equal(want) || f.CheckErrors != 0 {
+		t.Fatalf("checked = %v, check errors = %d", f.Checked, f.CheckErrors)
+	}
 
 	// A wrong key keeps the last counts and says why.
 	c2 := New(cfg, config.Secrets{FederationKey: "wrong"}, quiet())
@@ -330,5 +334,84 @@ func TestFederation(t *testing.T) {
 	c3.Refresh(context.Background())
 	if f := c3.Snapshot().Federation; f.Configured {
 		t.Fatalf("no key: %+v", f)
+	}
+}
+
+func TestASourceThatStaysDownIsLoggedOnceAndOnRecovery(t *testing.T) {
+	var failing atomic.Bool
+	failing.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failing.Load() {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+	}))
+	defer srv.Close()
+
+	var buf strings.Builder
+	log := slog.New(slog.NewTextHandler(&buf, nil))
+	cfg := &config.Config{Sources: config.Sources{Prometheus: []config.Prometheus{{Name: "p", URL: srv.URL}}}}
+	c := New(cfg, config.Secrets{}, log)
+	for range 3 {
+		c.Refresh(context.Background())
+	}
+	if n := strings.Count(buf.String(), "prometheus collection failed"); n != 1 {
+		t.Fatalf("logged the same failure %d times:\n%s", n, buf.String())
+	}
+	failing.Store(false)
+	c.Refresh(context.Background())
+	c.Refresh(context.Background())
+	if n := strings.Count(buf.String(), "recovered"); n != 1 {
+		t.Fatalf("logged recovery %d times:\n%s", n, buf.String())
+	}
+	failing.Store(true)
+	c.Refresh(context.Background())
+	if n := strings.Count(buf.String(), "prometheus collection failed"); n != 2 {
+		t.Fatalf("a new failure after recovery was not logged:\n%s", buf.String())
+	}
+}
+
+func TestFederationCheckErrorsAreKept(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"checked":"2026-11-12T20:00:00Z","errors":1,"live":2,"attention":0,"setting":0,"links":[]}`)
+	}))
+	defer srv.Close()
+	cfg := &config.Config{Sources: config.Sources{Federation: &config.Endpoint{URL: srv.URL}}}
+	c := New(cfg, config.Secrets{FederationKey: "fk"}, quiet())
+	c.Refresh(context.Background())
+	if f := c.Snapshot().Federation; f.CheckErrors != 1 {
+		t.Fatalf("stats = %+v", f)
+	}
+}
+
+func TestLinkFailuresAreKeyedByURLAndRecoverOnlyWhenUp(t *testing.T) {
+	var code atomic.Int32
+	code.Store(200)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(int(code.Load())) }))
+	defer up.Close()
+	gone := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	gone.Close() // refuses connections from here on
+
+	var buf strings.Builder
+	c := New(&config.Config{}, config.Secrets{}, slog.New(slog.NewTextHandler(&buf, nil)))
+	// Two links with the same name: one down, one up. Neither resets the other.
+	for range 3 {
+		c.probe(context.Background(), config.Link{Name: "Portal", URL: gone.URL, Probe: true})
+		c.probe(context.Background(), config.Link{Name: "Portal", URL: up.URL, Probe: true})
+	}
+	if n := strings.Count(buf.String(), "link check failed"); n != 1 {
+		t.Fatalf("logged %d failures:\n%s", n, buf.String())
+	}
+	if strings.Contains(buf.String(), "recovered") {
+		t.Fatalf("logged a recovery that did not happen:\n%s", buf.String())
+	}
+	// A link that answers 502 after failing has not recovered.
+	code.Store(502)
+	c.probe(context.Background(), config.Link{Name: "Other", URL: gone.URL, Probe: true})
+	c.probe(context.Background(), config.Link{Name: "Other", URL: up.URL, Probe: true})
+	if strings.Contains(buf.String(), "recovered") {
+		t.Fatalf("a 502 was logged as recovered:\n%s", buf.String())
 	}
 }

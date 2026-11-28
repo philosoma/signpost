@@ -93,12 +93,13 @@ func (c *Collector) collectPrometheus(ctx context.Context, idx int, src config.P
 	defer c.mu.Unlock()
 	if err != nil {
 		if ctx.Err() == nil {
-			c.log.Warn("prometheus collection failed", "source", src.Name, "error", err)
+			c.logFailure("prometheus:"+src.Name, "prometheus collection failed", err, "source", src.Name)
 		}
 		c.snap.Prometheus[idx].Name = src.Name
 		c.snap.Prometheus[idx].Error = describe(err)
 		return
 	}
+	c.logRecovery("prometheus:"+src.Name, "prometheus collection recovered", "source", src.Name)
 	s.UpdatedAt = time.Now().UTC()
 	c.snap.Prometheus[idx] = *s
 }

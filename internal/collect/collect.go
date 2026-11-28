@@ -56,6 +56,8 @@ type Collector struct {
 	secrets config.Secrets
 	client  *http.Client
 	log     *slog.Logger
+	// failures keeps a source that stays down from logging every refresh.
+	failures failures
 
 	mu   sync.RWMutex
 	snap Snapshot
@@ -181,12 +183,14 @@ func (c *Collector) Refresh(ctx context.Context) {
 
 // relayout rereads the route files, if discovery is on, and sets the page's
 // links. A link that stays keeps its last status, so the page does not flash
-// "Checking" on every refresh. If the files cannot be read, the last good list
-// is kept and the failure is recorded. Only Refresh and New call it, one at a time.
+// "Checking" on every refresh. If the directory cannot be read, the last good
+// list is kept and the failure is recorded; if only some files cannot be read,
+// the rest are used and those files are named. Only Refresh and New call it,
+// one at a time.
 func (c *Collector) relayout() []config.Section {
 	var health *Health
 	if d := c.cfg.Discover; d != nil {
-		hosts, err := routedHosts(d.Dir)
+		hosts, skipped, err := routedHosts(d.Dir)
 		h := Health{}
 		c.mu.RLock()
 		if c.snap.Discovery != nil {
@@ -194,11 +198,22 @@ func (c *Collector) relayout() []config.Section {
 		}
 		c.mu.RUnlock()
 		if err != nil {
-			c.log.Warn("read routes", "dir", d.Dir, "error", err)
+			c.logFailure("routes", "read routes", err, "dir", d.Dir)
 			h.Error = "route files unreadable"
 		} else {
 			c.hosts = hosts
 			h.Error, h.UpdatedAt = "", time.Now().UTC()
+			// The rest are still used, but the apps in these files are missing.
+			if len(skipped) > 0 {
+				c.logFailure("routes", "read route files", fmt.Errorf("unreadable: %s", strings.Join(skipped, ", ")), "dir", d.Dir)
+				what := "route file"
+				if len(skipped) > 1 {
+					what = fmt.Sprintf("%d route files", len(skipped))
+				}
+				h.Error = fmt.Sprintf("%s unreadable: %s", what, strings.Join(skipped, ", "))
+			} else {
+				c.logRecovery("routes", "route files readable again", "dir", d.Dir)
+			}
 		}
 		health = &h
 	}

@@ -19,8 +19,14 @@ type pageData struct {
 }
 
 type liveData struct {
-	Now        time.Time
-	Started    bool
+	Now time.Time
+	// Behind says how long ago the figures were collected, when that is longer
+	// than a few refreshes, so stuck collection is not shown as current.
+	Behind string
+	// DiscoveryNote says the list of apps may be incomplete or out of date.
+	DiscoveryNote string
+	// FedNote qualifies the Federation peerings table.
+	FedNote    string
 	Tiles      []tile
 	Sections   []sectionView
 	NetBird    *collect.NetBirdStats
@@ -52,20 +58,23 @@ type linkView struct {
 	Status collect.LinkStatus
 }
 
+// Stale marks rows from a Prometheus that is not answering now: they are the
+// last it reported.
 type hostRow struct {
 	Source string
+	Stale  bool
 	collect.Host
 }
 
 type alertRow struct {
 	Source string
+	Stale  bool
 	collect.Alert
 }
 
 func buildLive(cfg *config.Config, snap collect.Snapshot, now time.Time) liveData {
 	d := liveData{
 		Now:        now,
-		Started:    !snap.GeneratedAt.IsZero(),
 		NetBird:    snap.NetBird,
 		Federation: snap.Federation,
 		Portal:     snap.Portal,
@@ -92,29 +101,57 @@ func buildLive(cfg *config.Config, snap collect.Snapshot, now time.Time) liveDat
 	}
 
 	for _, p := range snap.Prometheus {
+		stale := p.Error != ""
 		for _, h := range p.Hosts {
-			d.Hosts = append(d.Hosts, hostRow{Source: p.Name, Host: h})
+			d.Hosts = append(d.Hosts, hostRow{Source: p.Name, Stale: stale, Host: h})
 		}
 		for _, a := range p.Alerts {
-			d.Alerts = append(d.Alerts, alertRow{Source: p.Name, Alert: a})
+			d.Alerts = append(d.Alerts, alertRow{Source: p.Name, Stale: stale, Alert: a})
 		}
+	}
+
+	refresh := cfg.Refresh()
+	if refresh <= 0 {
+		refresh = 30 * time.Second
+	}
+	if !snap.GeneratedAt.IsZero() && now.Sub(snap.GeneratedAt) > 3*refresh {
+		d.Behind = ago(now, snap.GeneratedAt)
+	}
+	if h := snap.Discovery; h != nil && h.Error != "" {
+		d.DiscoveryNote = "The list of apps may be incomplete: " + h.Error
+		if !h.UpdatedAt.IsZero() && h.Error == "route files unreadable" {
+			d.DiscoveryNote += ". Last read " + ago(now, h.UpdatedAt)
+		}
+		d.DiscoveryNote += "."
+	}
+	if snap.Federation != nil {
+		d.FedNote = federationNote(snap.Federation, now)
 	}
 
 	// A tile shows only when its source is configured: one never set up is
 	// left off the page, not shown as "Off".
 	d.Tiles = []tile{servicesTile(d.Sections)}
 	if snap.Federation != nil {
-		d.Tiles = append(d.Tiles, federationTile(snap.Federation))
+		d.Tiles = append(d.Tiles, federationTile(snap.Federation, now))
 	}
 	if snap.NetBird != nil {
 		d.Tiles = append(d.Tiles, meshTile(snap.NetBird))
 	}
-	d.Tiles = append(d.Tiles, alertsTile(snap.Prometheus), fabricTile(snap.Portal))
+	if len(snap.Prometheus) > 0 {
+		d.Tiles = append(d.Tiles, alertsTile(snap.Prometheus))
+	}
+	if snap.Portal != nil {
+		d.Tiles = append(d.Tiles, fabricTile(snap.Portal))
+	}
 	return d
 }
 
-// reservedIDs are element ids already on the page, so a link cannot take them.
-var reservedIDs = map[string]bool{"observability": true, "offline-peers": true, "federation-peerings": true, "sp-live": true, "sp-frame": true}
+// reservedIDs are element ids already on the page. A link's id goes in the
+// address bar (#id), so it must not name one of them.
+var reservedIDs = map[string]bool{"observability": true, "offline-peers": true, "federation-peerings": true}
+
+// pageIDPrefixes start the page's own ids: sp-menu, section-0 and the like.
+var pageIDPrefixes = []string{"sp-", "section-"}
 
 // linkIDs gives each framed link a short, unique id made from its name, in
 // config order. Links that open normally get "".
@@ -128,8 +165,16 @@ func linkIDs(sections []config.Section) []string {
 				continue
 			}
 			base := slug(l.Name)
+			// Numbering alone cannot move a name off a prefix ("section-a-2"
+			// still starts with "section-"), so such names get their own.
+			for _, pre := range pageIDPrefixes {
+				if strings.HasPrefix(base, pre) {
+					base = "link-" + base
+					break
+				}
+			}
 			id := base
-			for n := 2; used[id] || reservedIDs[id] || strings.HasPrefix(id, "section-"); n++ {
+			for n := 2; used[id] || reservedIDs[id]; n++ {
 				id = fmt.Sprintf("%s-%d", base, n)
 			}
 			used[id] = true
@@ -161,7 +206,7 @@ func slug(name string) string {
 }
 
 func servicesTile(sections []sectionView) tile {
-	up, checked, bad := 0, 0, 0
+	up, checked, down, refused := 0, 0, 0, 0
 	pending := false
 	for _, s := range sections {
 		for _, l := range s.Links {
@@ -169,8 +214,12 @@ func servicesTile(sections []sectionView) tile {
 			case collect.StateUp:
 				up++
 				checked++
-			case collect.StateDown, collect.StateRefused:
-				bad++
+			case collect.StateDown:
+				down++
+				checked++
+			case collect.StateRefused:
+				// Blocked, not known to be down: the row says Refused too.
+				refused++
 				checked++
 			case collect.StatePending:
 				pending = true
@@ -186,9 +235,15 @@ func servicesTile(sections []sectionView) tile {
 	}
 	t.Value = fmt.Sprintf("%d/%d", up, checked)
 	t.Detail = "responding"
-	if bad > 0 {
-		t.Chip, t.Status = "err", fmt.Sprintf("%d down", bad)
-	} else {
+	switch {
+	case down > 0:
+		t.Chip, t.Status = "err", fmt.Sprintf("%d down", down)
+		if refused > 0 {
+			t.Detail = fmt.Sprintf("responding, %d refused", refused)
+		}
+	case refused > 0:
+		t.Chip, t.Status = "warn", fmt.Sprintf("%d refused", refused)
+	default:
 		t.Chip, t.Status = "ok", "All up"
 	}
 	return t
@@ -209,6 +264,9 @@ func meshTile(nb *collect.NetBirdStats) tile {
 		switch {
 		case nb.Error != "":
 			t.Detail, t.Chip, t.Status = nb.Error, "warn", "Stale"
+		case nb.Total == 0:
+			// Nothing to count is not "all online": the token may see no peers.
+			t.Value, t.Detail, t.Chip, t.Status = "0", "No peers visible", "warn", "None"
 		case nb.Connected < nb.Total:
 			t.Chip, t.Status = "warn", fmt.Sprintf("%d offline", nb.Total-nb.Connected)
 		default:
@@ -218,7 +276,11 @@ func meshTile(nb *collect.NetBirdStats) tile {
 	return t
 }
 
-func federationTile(f *collect.FederationStats) tile {
+// fedCheckMaxAge is how old Federation's own link check may be before its
+// states are treated as out of date. It checks every minute.
+const fedCheckMaxAge = 10 * time.Minute
+
+func federationTile(f *collect.FederationStats, now time.Time) tile {
 	t := tile{Label: "Federation", Value: "—"}
 	switch {
 	case !f.Configured:
@@ -233,6 +295,17 @@ func federationTile(f *collect.FederationStats) tile {
 		switch {
 		case f.Error != "":
 			t.Detail, t.Chip, t.Status = f.Error, "warn", "Stale"
+		case f.Checked.IsZero():
+			// Federation has just started and has not measured its links.
+			t.Detail, t.Chip, t.Status = "Federation is checking its links", "muted", "Pending"
+		case now.Sub(f.Checked) > fedCheckMaxAge:
+			t.Detail, t.Chip, t.Status = "Federation last checked its links "+ago(now, f.Checked), "warn", "Stale"
+		case f.CheckErrors > 0 && f.Attention > 0:
+			t.Detail, t.Chip, t.Status = "Federation's last check had errors", "err", fmt.Sprintf("%d need attention", f.Attention)
+		case f.CheckErrors > 0:
+			// Federation keeps the states it had when a check fails, so "live"
+			// here may be old news.
+			t.Detail, t.Chip, t.Status = "Federation's last check had errors", "warn", "Check failed"
 		case f.Total() == 0:
 			t.Value, t.Detail, t.Chip, t.Status = "0", "No peerings yet", "muted", "None"
 		case f.Attention > 0:
@@ -244,6 +317,24 @@ func federationTile(f *collect.FederationStats) tile {
 		}
 	}
 	return t
+}
+
+// federationNote qualifies the peerings table when its states may be out of
+// date, or returns "" when they are current.
+func federationNote(f *collect.FederationStats, now time.Time) string {
+	switch {
+	case !f.Configured || f.UpdatedAt.IsZero():
+		return ""
+	case f.Error != "":
+		return "Stale: " + f.Error
+	case f.Checked.IsZero():
+		return "Federation has not checked its links since it started."
+	case now.Sub(f.Checked) > fedCheckMaxAge:
+		return "Federation last checked its links " + ago(now, f.Checked) + ", so these states may be out of date."
+	case f.CheckErrors > 0:
+		return "Federation's last check had errors, so these states may be out of date. Its own page says why."
+	}
+	return ""
 }
 
 // fedChip and fedLabel style a peering's state from Federation's summary.
@@ -275,46 +366,46 @@ func alertsTile(proms []collect.PromStats) tile {
 		t.Detail, t.Chip, t.Status = "No Prometheus set", "muted", "Off"
 		return t
 	}
-	firing, reporting, failing := 0, 0, 0
+	// fresh answered just now; stale answered before but not now, and its last
+	// alerts still count; failed never answered.
+	firing, fresh, stale, failed := 0, 0, 0, 0
 	for _, p := range proms {
-		if !p.UpdatedAt.IsZero() {
-			reporting++
-			firing += len(p.Alerts)
+		switch {
+		case p.UpdatedAt.IsZero():
+			if p.Error != "" {
+				failed++
+			}
+			continue
+		case p.Error != "":
+			stale++
+		default:
+			fresh++
 		}
-		if p.Error != "" {
-			failing++
-		}
+		firing += len(p.Alerts)
 	}
-	if reporting == 0 && failing == 0 {
+	switch {
+	case fresh+stale == 0 && failed == 0:
 		t.Detail, t.Chip, t.Status = "Checking", "muted", "Pending"
 		return t
-	}
-	if reporting == 0 {
+	case fresh+stale == 0:
 		t.Detail, t.Chip, t.Status = "No Prometheus reachable", "err", "Unavailable"
 		return t
 	}
 	t.Value = fmt.Sprintf("%d", firing)
-	t.Detail = fmt.Sprintf("across %d of %d Prometheus", reporting-staleCount(proms), len(proms))
+	t.Detail = fmt.Sprintf("across %d of %d Prometheus", fresh, len(proms))
 	switch {
+	case fresh == 0:
+		// Every source has gone quiet: the number is the last known, not a count.
+		t.Detail, t.Chip, t.Status = "No Prometheus reachable now; last known", "warn", "Stale"
 	case firing > 0:
 		t.Chip, t.Status = "err", "Firing"
-	case failing > 0:
+	case fresh < len(proms):
 		// Zero alerts from a partial view is not an all-clear.
 		t.Chip, t.Status = "warn", "Partial"
 	default:
 		t.Chip, t.Status = "ok", "Clear"
 	}
 	return t
-}
-
-func staleCount(proms []collect.PromStats) int {
-	n := 0
-	for _, p := range proms {
-		if p.Error != "" && !p.UpdatedAt.IsZero() {
-			n++
-		}
-	}
-	return n
 }
 
 func fabricTile(p *collect.PortalStats) tile {

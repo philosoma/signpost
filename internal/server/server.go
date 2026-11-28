@@ -72,7 +72,7 @@ func New(cfg *config.Config, src Source, version string, log *slog.Logger) (http
 	guarded.HandleFunc("GET /{$}", s.handlePage)
 	guarded.HandleFunc("GET /api/live", s.handleLive)
 	guarded.HandleFunc("GET /api/status", s.handleStatus)
-	guarded.Handle("GET /static/", http.StripPrefix("/static/", cacheStatic(http.FileServerFS(static))))
+	guarded.Handle("GET /static/", http.StripPrefix("/static/", cacheStatic(noListing(http.FileServerFS(static)))))
 
 	root := http.NewServeMux()
 	// Liveness only: no stats and no identity, because it bypasses the login.
@@ -118,6 +118,18 @@ func securityHeaders(next http.Handler) http.Handler {
 		h.Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self'; frame-src https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("Referrer-Policy", "no-referrer")
+		next.ServeHTTP(w, r)
+	})
+}
+
+// noListing answers 404 for a directory, so /static/ serves files but never an
+// index of them.
+func noListing(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "" || strings.HasSuffix(r.URL.Path, "/") {
+			http.NotFound(w, r)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
 }

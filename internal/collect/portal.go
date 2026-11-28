@@ -50,7 +50,7 @@ func (c *Collector) collectPortal(ctx context.Context) {
 	defer c.mu.Unlock()
 	if err != nil {
 		if ctx.Err() == nil {
-			c.log.Warn("portal collection failed", "error", err)
+			c.logFailure("portal", "portal collection failed", err)
 		}
 		prev := *c.snap.Portal
 		prev.Configured = true
@@ -58,6 +58,7 @@ func (c *Collector) collectPortal(ctx context.Context) {
 		c.snap.Portal = &prev
 		return
 	}
+	c.logRecovery("portal", "portal collection recovered")
 	s.UpdatedAt = time.Now().UTC()
 	c.snap.Portal = s
 }

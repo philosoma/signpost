@@ -239,6 +239,7 @@ main { max-width: 1160px; margin: 0 auto; padding: 1.8em 2em 1em; }
   color: var(--err-text);
   font-size: .92em;
 }
+.banner.warn { background: var(--amber-deep); border-color: var(--amber); color: var(--warn-text); }
 
 /* Sections */
 .section-title {

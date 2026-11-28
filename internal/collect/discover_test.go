@@ -70,12 +70,81 @@ func TestRoutedHostsReadsNamesOnly(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "sub.yml"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	got, err := routedHosts(dir)
+	got, skipped, err := routedHosts(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(got, []string{"panoscope.site.example"}) {
+	if !slices.Equal(got, []string{"panoscope.site.example"}) || len(skipped) != 0 {
+		t.Fatalf("hosts = %v, skipped = %v", got, skipped)
+	}
+}
+
+func TestRoutedHostsSkipsCommentsNegationsAndOddNames(t *testing.T) {
+	dir := t.TempDir()
+	body := "# rule: \"Host(`commented.site.example`)\"\n" +
+		"http:\n  routers:\n" +
+		"    # old: \"Host(`indented.site.example`)\"\n" +
+		"    a:\n      rule: \"Host(`live.site.example`) && !Host(`not.site.example`)\"\n" +
+		"    b:\n      rule: \"Host(`evil.example.com#.site.example`)\"\n" +
+		"    c:\n      rule: \"Host(`evil.example.com?.site.example`)\"\n" +
+		"    d:\n      rule: \"Host(`Upper.Site.Example`)\"\n"
+	if err := os.WriteFile(filepath.Join(dir, "r.yml"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := routedHosts(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"live.site.example", "upper.site.example"}; !slices.Equal(got, want) {
+		t.Fatalf("hosts = %v, want %v", got, want)
+	}
+}
+
+func TestSymlinkedRouteFileIsRead(t *testing.T) {
+	dir, elsewhere := t.TempDir(), t.TempDir()
+	writeRoute(t, elsewhere, "real.yml", "sentry.site.example")
+	if err := os.Symlink(filepath.Join(elsewhere, "real.yml"), filepath.Join(dir, "sentry.yml")); err != nil {
+		t.Fatal(err)
+	}
+	got, _, err := routedHosts(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got, []string{"sentry.site.example"}) {
 		t.Fatalf("hosts = %v", got)
+	}
+}
+
+func TestUnreadableRouteFileIsNamedAndTheRestUsed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any file")
+	}
+	dir := t.TempDir()
+	writeRoute(t, dir, "a.yml", "panoscope.site.example")
+	writeRoute(t, dir, "b.yml", "sentry.site.example")
+	if err := os.Chmod(filepath.Join(dir, "b.yml"), 0); err != nil {
+		t.Fatal(err)
+	}
+	c := New(discoverConfig(dir), config.Secrets{}, quiet())
+	s := c.Snapshot()
+	if s.Discovery == nil || !strings.Contains(s.Discovery.Error, "b.yml") {
+		t.Fatalf("discovery = %+v", s.Discovery)
+	}
+	if got := titlesAndNames(s.Sections); !slices.Contains(got, "Observe: Panoscope, Grafana") {
+		t.Fatalf("sections = %v", got)
+	}
+}
+
+func TestCatalogueAndHideIgnoreCase(t *testing.T) {
+	cfg := discoverConfig(t.TempDir())
+	cfg.Discover.Catalogue[1].Prefix = "PanoScope"
+	cfg.Discover.Hide = []string{"MGMT"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	got := titlesAndNames(layout(cfg, []string{"panoscope.site.example", "mgmt.site.example"}))
+	if !slices.Contains(got, "Observe: Panoscope, Grafana") || slices.ContainsFunc(got, func(s string) bool { return strings.Contains(s, "Mgmt") }) {
+		t.Fatalf("sections = %v", got)
 	}
 }
 

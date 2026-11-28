@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -143,6 +144,110 @@ func TestStaleZeroIsNotShownAsClear(t *testing.T) {
 	if got := alertsTile([]collect.PromStats{{Health: collect.Health{Error: "timed out"}}}); got.Value != "—" || got.Status != "Unavailable" {
 		t.Fatalf("tile = %+v", got)
 	}
+	// Both answered once and both have stopped: last known, never "Partial".
+	both := []collect.PromStats{
+		{Health: collect.Health{UpdatedAt: now, Error: "no route"}},
+		{Health: collect.Health{UpdatedAt: now, Error: "timed out"}},
+	}
+	if got := alertsTile(both); got.Status != "Stale" || got.Chip != "warn" {
+		t.Fatalf("all stale: %+v", got)
+	}
+	// One fresh and clear, one stale: partial, counted across the fresh one only.
+	got = alertsTile([]collect.PromStats{
+		{Health: collect.Health{UpdatedAt: now}},
+		{Health: collect.Health{UpdatedAt: now, Error: "timed out"}},
+	})
+	if got.Status != "Partial" || got.Detail != "across 1 of 2 Prometheus" {
+		t.Fatalf("one stale: %+v", got)
+	}
+}
+
+func TestStaleAlertsAndHostsAreMarked(t *testing.T) {
+	now := time.Now()
+	snap := collect.Snapshot{GeneratedAt: now, Prometheus: []collect.PromStats{{
+		Name:   "obs-2",
+		Health: collect.Health{UpdatedAt: now.Add(-time.Hour), Error: "no route"},
+		Alerts: []collect.Alert{{Name: "DiskFull"}},
+		Hosts:  []collect.Host{{Instance: "core-1"}},
+	}}}
+	body := get(handler(t, snap), "/", admin).Body.String()
+	if !strings.Contains(body, `<div class="banner warn"><strong>DiskFull</strong> · obs-2 · last known</div>`) {
+		t.Error("a stale alert is not marked")
+	}
+	if !strings.Contains(body, `<td>obs-2<div class="cell-note warn">Stale</div></td>`) {
+		t.Error("a stale host row is not marked")
+	}
+}
+
+func TestServicesTileCountsRefusedApart(t *testing.T) {
+	sv := func(states ...collect.LinkState) []sectionView {
+		var links []linkView
+		for _, s := range states {
+			links = append(links, linkView{Status: collect.LinkStatus{State: s}})
+		}
+		return []sectionView{{Links: links}}
+	}
+	if got := servicesTile(sv(collect.StateUp, collect.StateRefused)); got.Chip != "warn" || got.Status != "1 refused" || got.Value != "1/2" {
+		t.Errorf("refused only: %+v", got)
+	}
+	if got := servicesTile(sv(collect.StateUp, collect.StateDown, collect.StateRefused)); got.Chip != "err" || got.Status != "1 down" || got.Detail != "responding, 1 refused" {
+		t.Errorf("down and refused: %+v", got)
+	}
+	if got := servicesTile(sv(collect.StateUp, collect.StateUp)); got.Chip != "ok" || got.Status != "All up" {
+		t.Errorf("all up: %+v", got)
+	}
+}
+
+func TestLinkIDsNeverLoopAndAvoidPageIDs(t *testing.T) {
+	sections := []config.Section{{Title: "S", Links: []config.Link{
+		{Name: "Section A", URL: "https://a.example"},
+		{Name: "Section A", URL: "https://b.example"},
+		{Name: "SP menu", URL: "https://c.example"},
+		{Name: "Section 0", URL: "https://d.example"},
+	}}}
+	done := make(chan []string, 1)
+	go func() { done <- linkIDs(sections) }()
+	select {
+	case ids := <-done:
+		want := []string{"link-section-a", "link-section-a-2", "link-sp-menu", "link-section-0"}
+		if !slices.Equal(ids, want) {
+			t.Fatalf("ids = %v, want %v", ids, want)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("linkIDs did not return")
+	}
+}
+
+func TestCollectionBehindIsShown(t *testing.T) {
+	now := time.Now()
+	if d := buildLive(testConfig(), collect.Snapshot{GeneratedAt: now.Add(-10 * time.Second)}, now); d.Behind != "" {
+		t.Fatalf("fresh data marked behind: %q", d.Behind)
+	}
+	snap := collect.Snapshot{GeneratedAt: now.Add(-5 * time.Minute)}
+	if d := buildLive(testConfig(), snap, now); d.Behind != "5m ago" {
+		t.Fatalf("behind = %q", d.Behind)
+	}
+	if body := get(handler(t, snap), "/", admin).Body.String(); !strings.Contains(body, "These figures were last collected 5m ago") {
+		t.Error("page does not say the figures are old")
+	}
+}
+
+func TestDiscoveryProblemIsShown(t *testing.T) {
+	snap := collect.Snapshot{GeneratedAt: time.Now(), Discovery: &collect.Health{UpdatedAt: time.Now(), Error: "route file unreadable: b.yml"}}
+	if body := get(handler(t, snap), "/", admin).Body.String(); !strings.Contains(body, "The list of apps may be incomplete: route file unreadable: b.yml.") {
+		t.Error("page does not say the app list is incomplete")
+	}
+}
+
+func TestFederationNoteWhenItsCheckFails(t *testing.T) {
+	now := time.Now()
+	snap := collect.Snapshot{GeneratedAt: now, Federation: &collect.FederationStats{
+		Configured: true, Live: 1, Checked: now, CheckErrors: 1, Health: collect.Health{UpdatedAt: now},
+		Links: []collect.FederationLink{{Name: "Canada", State: "live"}},
+	}}
+	if body := get(handler(t, snap), "/", admin).Body.String(); !strings.Contains(body, "Federation&#39;s last check had errors") {
+		t.Error("peerings table does not say Federation's check failed")
+	}
 }
 
 func TestMeshTileStates(t *testing.T) {
@@ -157,6 +262,7 @@ func TestMeshTileStates(t *testing.T) {
 		{&collect.NetBirdStats{Configured: true, Total: 2, Connected: 2, Health: collect.Health{UpdatedAt: now}}, "All online", "2/2"},
 		{&collect.NetBirdStats{Configured: true, Total: 2, Connected: 1, Health: collect.Health{UpdatedAt: now}}, "1 offline", "1/2"},
 		{&collect.NetBirdStats{Configured: true, Total: 2, Connected: 2, Health: collect.Health{UpdatedAt: now, Error: "timed out"}}, "Stale", "2/2"},
+		{&collect.NetBirdStats{Configured: true, Health: collect.Health{UpdatedAt: now}}, "None", "0"},
 	}
 	for _, tc := range cases {
 		got := meshTile(tc.in)
@@ -247,14 +353,19 @@ func TestFederationTileStates(t *testing.T) {
 		{&collect.FederationStats{Configured: false}, "Off", "—"},
 		{&collect.FederationStats{Configured: true}, "Pending", "—"},
 		{&collect.FederationStats{Configured: true, Health: collect.Health{Error: "HTTP 401"}}, "Unavailable", "—"},
-		{&collect.FederationStats{Configured: true, Health: ok}, "None", "0"},
-		{&collect.FederationStats{Configured: true, Live: 2, Health: ok}, "All live", "2/2"},
-		{&collect.FederationStats{Configured: true, Live: 1, Setting: 1, Health: ok}, "1 in setup", "1/2"},
-		{&collect.FederationStats{Configured: true, Live: 1, Attention: 1, Setting: 1, Health: ok}, "1 need attention", "1/3"},
-		{&collect.FederationStats{Configured: true, Live: 1, Health: collect.Health{UpdatedAt: now, Error: "timed out"}}, "Stale", "1/1"},
+		{&collect.FederationStats{Configured: true, Health: ok, Checked: now}, "None", "0"},
+		{&collect.FederationStats{Configured: true, Live: 2, Health: ok, Checked: now}, "All live", "2/2"},
+		{&collect.FederationStats{Configured: true, Live: 1, Setting: 1, Health: ok, Checked: now}, "1 in setup", "1/2"},
+		{&collect.FederationStats{Configured: true, Live: 1, Attention: 1, Setting: 1, Health: ok, Checked: now}, "1 need attention", "1/3"},
+		{&collect.FederationStats{Configured: true, Live: 1, Health: collect.Health{UpdatedAt: now, Error: "timed out"}, Checked: now}, "Stale", "1/1"},
+		// Federation's own check: not run yet, too old, or failing.
+		{&collect.FederationStats{Configured: true, Live: 2, Health: ok}, "Pending", "2/2"},
+		{&collect.FederationStats{Configured: true, Live: 2, Health: ok, Checked: now.Add(-20 * time.Minute)}, "Stale", "2/2"},
+		{&collect.FederationStats{Configured: true, Live: 2, Health: ok, Checked: now, CheckErrors: 1}, "Check failed", "2/2"},
+		{&collect.FederationStats{Configured: true, Live: 1, Attention: 1, Health: ok, Checked: now, CheckErrors: 1}, "1 need attention", "1/2"},
 	}
 	for _, tc := range cases {
-		got := federationTile(tc.in)
+		got := federationTile(tc.in, now)
 		if got.Status != tc.status || got.Value != tc.value {
 			t.Errorf("%+v: got %q %q", tc.in, got.Status, got.Value)
 		}
@@ -273,7 +384,17 @@ func TestUnconfiguredTilesAreLeftOff(t *testing.T) {
 	if strings.Contains(got, "Mesh peers") || strings.Contains(got, "Federation") {
 		t.Fatalf("unconfigured tiles shown: %s", got)
 	}
+	if got != "Services" {
+		t.Fatalf("tiles = %s", got)
+	}
 	got = strings.Join(labels(collect.Snapshot{NetBird: &collect.NetBirdStats{}, Federation: &collect.FederationStats{}}), ",")
+	if got != "Services,Federation,Mesh peers" {
+		t.Fatalf("tiles = %s", got)
+	}
+	got = strings.Join(labels(collect.Snapshot{
+		NetBird: &collect.NetBirdStats{}, Federation: &collect.FederationStats{},
+		Prometheus: []collect.PromStats{{Name: "p"}}, Portal: &collect.PortalStats{},
+	}), ",")
 	if got != "Services,Federation,Mesh peers,Firing alerts,Fabric orgs" {
 		t.Fatalf("tiles = %s", got)
 	}
@@ -298,5 +419,17 @@ func TestPageHasTheFavicon(t *testing.T) {
 	rec := get(h, "/static/favicon.svg", admin)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "<svg") || !strings.Contains(rec.Header().Get("Content-Type"), "svg") {
 		t.Fatalf("favicon: %d %q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+}
+
+func TestStaticServesFilesButNoListing(t *testing.T) {
+	h := handler(t, collect.Snapshot{})
+	for _, path := range []string{"/static/", "/static/flags/"} {
+		if rec := get(h, path, admin); rec.Code != http.StatusNotFound {
+			t.Errorf("%s: %d, want 404", path, rec.Code)
+		}
+	}
+	if rec := get(h, "/static/signpost.css", admin); rec.Code != http.StatusOK {
+		t.Errorf("signpost.css: %d", rec.Code)
 	}
 }

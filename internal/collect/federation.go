@@ -13,6 +13,13 @@ type FederationStats struct {
 	Attention  int              `json:"attention"`
 	Setting    int              `json:"setting"`
 	Links      []FederationLink `json:"links,omitempty"`
+	// Checked is when Federation last measured its links. Zero means it has
+	// not measured them since it started.
+	Checked time.Time `json:"checked,omitzero"`
+	// CheckErrors counts problems with Federation's own last measurement, such
+	// as its edge being unreachable. Federation then keeps the states it had,
+	// so they may be out of date.
+	CheckErrors int `json:"check_errors"`
 }
 
 // Total is every peering, whatever its state.
@@ -27,9 +34,11 @@ type FederationLink struct {
 
 // federationSummary is Federation's GET /api/summary.
 type federationSummary struct {
-	Live      int `json:"live"`
-	Attention int `json:"attention"`
-	Setting   int `json:"setting"`
+	Checked   time.Time `json:"checked"`
+	Errors    int       `json:"errors"`
+	Live      int       `json:"live"`
+	Attention int       `json:"attention"`
+	Setting   int       `json:"setting"`
 	Links     []struct {
 		Name   string `json:"name"`
 		State  string `json:"state"`
@@ -50,7 +59,7 @@ func (c *Collector) collectFederation(ctx context.Context) {
 	defer c.mu.Unlock()
 	if err != nil {
 		if ctx.Err() == nil {
-			c.log.Warn("federation collection failed", "error", err)
+			c.logFailure("federation", "federation collection failed", err)
 		}
 		prev := *c.snap.Federation
 		prev.Configured = true
@@ -58,6 +67,7 @@ func (c *Collector) collectFederation(ctx context.Context) {
 		c.snap.Federation = &prev
 		return
 	}
+	c.logRecovery("federation", "federation collection recovered")
 	s.UpdatedAt = time.Now().UTC()
 	c.snap.Federation = s
 }
@@ -71,7 +81,7 @@ func (c *Collector) fetchFederation(ctx context.Context) (*FederationStats, erro
 	if err := c.getJSON(ctx, u, "Bearer "+c.secrets.FederationKey, &sum); err != nil {
 		return nil, err
 	}
-	s := &FederationStats{Configured: true, Live: sum.Live, Attention: sum.Attention, Setting: sum.Setting}
+	s := &FederationStats{Configured: true, Live: sum.Live, Attention: sum.Attention, Setting: sum.Setting, Checked: sum.Checked, CheckErrors: sum.Errors}
 	for _, l := range sum.Links {
 		s.Links = append(s.Links, FederationLink{Name: l.Name, State: l.State, Detail: l.Detail})
 	}
