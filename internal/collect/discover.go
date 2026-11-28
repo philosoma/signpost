@@ -1,6 +1,7 @@
 package collect
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"os"
@@ -17,14 +18,19 @@ import (
 // Route files are small; a larger one is not a route file.
 const maxRouteFile = 1 << 20
 
-var hostRule = regexp.MustCompile("Host\\(`([^`]+)`\\)")
+// hostRule finds Host(`name`) matchers. A leading "!" negates the matcher, so
+// that name is not routed by it.
+var hostRule = regexp.MustCompile("(!?)Host\\(`([^`]+)`\\)")
 
 // routedHosts returns every Host(`...`) name in the route files in dir, sorted.
 // Only the names are kept; nothing else in the files is read or stored.
-func routedHosts(dir string) ([]string, error) {
+// Commented-out lines, negated matchers and anything that is not a plain DNS
+// name are skipped. skipped names the route files that could not be read; the
+// names from the rest are still returned.
+func routedHosts(dir string) (hosts, skipped []string, err error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	seen := map[string]bool{}
 	for _, e := range entries {
@@ -32,29 +38,40 @@ func routedHosts(dir string) ([]string, error) {
 		if e.IsDir() || (ext != ".yml" && ext != ".yaml" && ext != ".toml") {
 			continue
 		}
-		info, err := e.Info()
-		if err != nil || !info.Mode().IsRegular() || info.Size() > maxRouteFile {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		path := filepath.Join(dir, e.Name())
+		// Stat, not the entry's own info, so a symlinked route file is followed.
+		info, err := os.Stat(path)
 		if err != nil {
+			skipped = append(skipped, e.Name())
 			continue
 		}
-		for _, m := range hostRule.FindAllSubmatch(b, -1) {
-			h := strings.ToLower(string(m[1]))
-			// Skip templated or malformed names.
-			if strings.ContainsAny(h, "<>{}$ /") {
+		if !info.Mode().IsRegular() || info.Size() > maxRouteFile {
+			continue
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			skipped = append(skipped, e.Name())
+			continue
+		}
+		for _, line := range bytes.Split(b, []byte("\n")) {
+			if t := bytes.TrimSpace(line); len(t) == 0 || t[0] == '#' {
 				continue
 			}
-			seen[h] = true
+			for _, m := range hostRule.FindAllSubmatch(line, -1) {
+				h := strings.ToLower(string(m[2]))
+				if len(m[1]) > 0 || !config.IsDNSName(h) {
+					continue
+				}
+				seen[h] = true
+			}
 		}
 	}
-	hosts := make([]string, 0, len(seen))
+	hosts = make([]string, 0, len(seen))
 	for h := range seen {
 		hosts = append(hosts, h)
 	}
 	sort.Strings(hosts)
-	return hosts, nil
+	return hosts, skipped, nil
 }
 
 // layout merges the discovered apps with the configured links into sections.

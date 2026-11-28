@@ -1,4 +1,5 @@
 {{define "live"}}{{$now := .Now}}
+{{with .Behind}}<div class="banner warn">These figures were last collected {{.}}, so they may be out of date.</div>{{end}}
 <section class="tiles" aria-label="Summary">
 {{range .Tiles}}
   <div class="card">
@@ -13,8 +14,10 @@
 </section>
 
 {{range .Alerts}}
-<div class="banner"><strong>{{.Name}}</strong>{{if .Severity}} · {{.Severity}}{{end}} · {{.Source}}</div>
+<div class="banner{{if .Stale}} warn{{end}}"><strong>{{.Name}}</strong>{{if .Severity}} · {{.Severity}}{{end}} · {{.Source}}{{if .Stale}} · last known{{end}}</div>
 {{end}}
+
+{{with .DiscoveryNote}}<div class="banner warn">{{.}}</div>{{end}}
 
 {{range $i, $s := .Sections}}
 <section id="section-{{$i}}">
@@ -45,7 +48,7 @@
     </tbody>
   </table>
   </div>
-  {{if .Error}}<div class="cell-note warn">Stale: {{.Error}}</div>{{end}}
+  {{with $.FedNote}}<div class="cell-note warn">{{.}}</div>{{end}}
 </section>
 {{end}}{{end}}
 
@@ -80,7 +83,7 @@
     <tbody>
     {{range .Hosts}}
       <tr>
-        <td>{{.Source}}</td>
+        <td>{{.Source}}{{if .Stale}}<div class="cell-note warn">Stale</div>{{end}}</td>
         <td>{{.Instance}}</td>
         <td class="{{meter .CPU}}">{{pct .CPU}}</td>
         <td class="{{meter .Memory}}">{{pct .Memory}}</td>
@@ -105,6 +108,7 @@
     </tbody>
   </table>
   </div>
+  {{if .Error}}<div class="cell-note warn">Stale: {{.Error}}</div>{{end}}
 </section>
 {{end}}{{end}}
 

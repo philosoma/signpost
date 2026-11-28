@@ -11,9 +11,19 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 )
+
+// dnsName is a lowercase DNS name: dot-separated labels of letters, digits and
+// inner hyphens.
+var dnsName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+
+// IsDNSName reports whether s is a lowercase DNS name such as "portal",
+// "admin.auth" or "site.example". Nothing that could end a host early, such
+// as "#", "?" or "/", passes.
+func IsDNSName(s string) bool { return len(s) <= 253 && dnsName.MatchString(s) }
 
 // Config is the whole configuration file.
 type Config struct {
@@ -214,8 +224,13 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(d.Dir) == "" {
 			errs = append(errs, errors.New("discover.dir is required"))
 		}
-		if strings.TrimSpace(d.Domain) == "" || strings.ContainsAny(d.Domain, "/:@ ") {
+		// Host names are compared in lower case, so the settings are too.
+		d.Domain = strings.ToLower(strings.Trim(strings.TrimSpace(d.Domain), "."))
+		if !IsDNSName(d.Domain) {
 			errs = append(errs, errors.New("discover.domain must be a DNS name"))
+		}
+		for i, h := range d.Hide {
+			d.Hide[i] = strings.ToLower(strings.TrimSpace(h))
 		}
 		if d.CoreAddress != "" && net.ParseIP(d.CoreAddress) == nil {
 			errs = append(errs, errors.New("discover.core_address must be an IP address"))
@@ -223,10 +238,12 @@ func (c *Config) Validate() error {
 		if d.OtherSection == "" {
 			d.OtherSection = "Other"
 		}
-		for i, e := range d.Catalogue {
+		for i := range d.Catalogue {
+			e := &d.Catalogue[i]
 			where := fmt.Sprintf("discover.catalogue[%d]", i)
-			if strings.TrimSpace(e.Prefix) == "" || strings.ContainsAny(e.Prefix, "/:@ ") {
-				errs = append(errs, fmt.Errorf("%s.prefix must be a DNS label", where))
+			e.Prefix = strings.ToLower(strings.TrimSpace(e.Prefix))
+			if !IsDNSName(e.Prefix) {
+				errs = append(errs, fmt.Errorf("%s.prefix must be a DNS name, such as portal or admin.auth", where))
 			}
 			if strings.TrimSpace(e.Name) == "" {
 				errs = append(errs, fmt.Errorf("%s.name is required", where))

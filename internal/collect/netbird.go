@@ -59,7 +59,7 @@ func (c *Collector) collectNetBird(ctx context.Context) {
 	defer c.mu.Unlock()
 	if err != nil {
 		if ctx.Err() == nil {
-			c.log.Warn("netbird collection failed", "error", err)
+			c.logFailure("netbird", "netbird collection failed", err)
 		}
 		// Replace rather than edit: Snapshot hands this pointer to readers.
 		prev := *c.snap.NetBird
@@ -68,6 +68,7 @@ func (c *Collector) collectNetBird(ctx context.Context) {
 		c.snap.NetBird = &prev
 		return
 	}
+	c.logRecovery("netbird", "netbird collection recovered")
 	s.UpdatedAt = time.Now().UTC()
 	c.snap.NetBird = s
 }

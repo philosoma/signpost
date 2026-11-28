@@ -78,7 +78,7 @@ func (c *Collector) probe(ctx context.Context, l config.Link) LinkStatus {
 	resp, err := c.client.Do(req)
 	if err != nil {
 		if ctx.Err() == nil {
-			c.log.Warn("link check failed", "link", l.Name, "error", err)
+			c.logFailure("link:"+target, "link check failed", err, "link", l.Name)
 		}
 		st.State, st.Detail = StateDown, describe(err)
 		return st
@@ -87,7 +87,9 @@ func (c *Collector) probe(ctx context.Context, l config.Link) LinkStatus {
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 	st.LatencyMS = time.Since(start).Milliseconds()
 	st.State = classify(resp.StatusCode)
-	if st.State != StateUp {
+	if st.State == StateUp {
+		c.logRecovery("link:"+target, "link check recovered", "link", l.Name)
+	} else {
 		st.Detail = http.StatusText(resp.StatusCode)
 		if st.Detail == "" {
 			st.Detail = "unexpected status"
