@@ -95,7 +95,8 @@ type Link struct {
 	URL         string `json:"url"`
 	Description string `json:"description"`
 	// Probe enables the up/down check. Turn it off for a surface the core
-	// cannot reach, so the page says "not checked" rather than "down".
+	// cannot reach, or one outside the node: it then shows no status rather
+	// than "down".
 	Probe bool `json:"probe"`
 	// ProbeURL replaces URL for the check when the front page is misleading.
 	ProbeURL string `json:"probe_url,omitempty"`
