@@ -112,10 +112,14 @@ func TestPageShowsLinksAndStates(t *testing.T) {
 		},
 	}
 	body := get(handler(t, snap), "/", admin).Body.String()
-	for _, want := range []string{"Test Net", "https://portal.example", "connection refused", "Not checked", "a@example.com"} {
+	for _, want := range []string{"Test Net", "https://portal.example", "connection refused", "a@example.com"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("page is missing %q", want)
 		}
+	}
+	// A link that is not checked carries no badge at all.
+	if strings.Contains(body, "Not checked") {
+		t.Error("an unchecked link shows a badge")
 	}
 }
 

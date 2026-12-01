@@ -27,7 +27,7 @@
     <a class="row" href="{{.URL}}"{{if .ID}} data-frame="{{.ID}}"{{end}}>
       <div class="h">
         <span>{{.Name}}</span>
-        <span class="badge {{chip .Status.State}}">{{stateLabel .Status.State}}</span>
+        {{if ne .Status.State "not_checked"}}<span class="badge {{chip .Status.State}}">{{stateLabel .Status.State}}</span>{{end}}
       </div>
       {{if .Description}}<div class="m">{{.Description}}</div>{{end}}
       {{if .Status.Detail}}<div class="fault">{{.Status.Detail}}</div>{{end}}
